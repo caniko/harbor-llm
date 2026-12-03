@@ -1,21 +1,30 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
   lstat,
   mkdir,
+  mkdtemp,
   open,
   readFile,
   readlink,
   realpath,
+  rm,
   stat,
+  symlink,
+  writeFile,
 } from "node:fs/promises";
 import { constants } from "node:fs";
+import { constants as osConstants, tmpdir } from "node:os";
 import { inflateSync } from "node:zlib";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 
 const exec = promisify(execFile);
+const modulePath = fileURLToPath(import.meta.url);
 // Only in-flight exports are shared. Completed environments remain owned by
 // direnv: arbitrary hooks and credentials must not acquire a second stale cache.
 const preparations = new Map();
@@ -180,6 +189,132 @@ async function revision(file) {
     .update(await readFile(file))
     .digest("hex");
 }
+
+const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+const direnvConfigVars = ["DIRENV_CONFIG", "XDG_DATA_HOME"];
+
+async function configureIsolatedDirenv(directory, configDir, env) {
+  const config = path.join(directory, "config");
+  await mkdir(config);
+
+  let global;
+  for (const name of ["direnv.toml", "config.toml"]) {
+    try {
+      global = parseToml(
+        await readFile(path.join(configDir, name), "utf8"),
+      ).global;
+      break;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  await writeFile(
+    path.join(config, "direnv.toml"),
+    stringifyToml({ global: { ...global, load_dotenv: false } }),
+  );
+  const lib = path.join(configDir, "lib");
+  if ((await stat(lib, { throwIfNoEntry: false }))?.isDirectory())
+    await symlink(lib, path.join(config, "lib"), "dir");
+
+  const userRc = path.join(configDir, "direnvrc");
+  const restore = direnvConfigVars.map((name) =>
+    env[name] === undefined
+      ? `unset ${name}`
+      : `export ${name}=${shellQuote(env[name])}`,
+  );
+  // direnv has already checked its isolated grant before it starts Bash.
+  await writeFile(
+    path.join(config, "direnvrc"),
+    [
+      ...restore,
+      `if [[ -f ${shellQuote(userRc)} ]]; then`,
+      `  source ${shellQuote(userRc)}`,
+      'elif [[ -f "$HOME/.direnvrc" ]]; then',
+      '  source "$HOME/.direnvrc"',
+      "fi",
+      "",
+    ].join("\n"),
+  );
+  const data = path.join(directory, "data");
+  await mkdir(data);
+  return { DIRENV_CONFIG: config, XDG_DATA_HOME: data };
+}
+
+// This entry point runs only after admission and both preparation locks.
+async function strictDirenvExport(
+  direnv,
+  envrc,
+  hash,
+  configDir,
+  config,
+  data,
+) {
+  const isolated = {
+    ...process.env,
+    DIRENV_CONFIG: config,
+    XDG_DATA_HOME: data,
+  };
+  let child;
+  let interrupted;
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+    process.on(signal, () => {
+      interrupted ??= signal;
+      child?.kill(signal);
+    });
+  }
+  const invoke = async (args, env) => {
+    if (interrupted) throw new Error("Interrupted");
+    const execution = exec(direnv, args, { env, maxBuffer: 8 * 1024 * 1024 });
+    child = execution.child;
+    return (await execution).stdout;
+  };
+  const changed = () =>
+    new Error("Project environment approval or definition changed");
+  try {
+    // Native status must see the real config (including whitelist) and store.
+    const status = JSON.parse(await invoke(["status", "--json"], process.env));
+    const rc = status.state?.foundRC;
+    if (
+      rc?.allowed !== 0 ||
+      path.basename(rc.path) !== ".envrc" ||
+      (await realpath(rc.path)) !== envrc ||
+      status.config?.ConfigDir !== configDir ||
+      (await revision(envrc)) !== hash
+    )
+      throw changed();
+
+    await invoke(["allow", envrc], isolated);
+    // `allow` can rediscover an ancestor if the file disappears. Require
+    // the private grant to name exactly the approved path and contents.
+    if (
+      !(
+        await stat(path.join(data, "direnv", "allow", hash), {
+          throwIfNoEntry: false,
+        })
+      )?.isFile() ||
+      (await revision(envrc)) !== hash
+    )
+      throw changed();
+    if (interrupted) throw new Error("Interrupted");
+    child = spawn(direnv, ["export", "json"], {
+      env: isolated,
+      stdio: "inherit",
+    });
+    const [code, signal] = await once(child, "exit");
+    const terminated = signal ?? interrupted;
+    return terminated ? 128 + osConstants.signals[terminated] : code;
+  } catch {
+    return interrupted ? 128 + osConstants.signals[interrupted] : 1;
+  }
+}
+
+if (
+  process.argv[1] === modulePath &&
+  process.argv[2] === "--strict-direnv-export"
+)
+  strictDirenvExport(...process.argv.slice(3)).then((code) => {
+    process.exitCode = code;
+  });
 
 export class EnvironmentApprovalRequired extends Error {
   constructor(project, envrc, hash) {
@@ -380,7 +515,7 @@ export function createProjectEnvironments({
   const base = { ...baseline };
   for (const name of Object.keys(base)) {
     if (
-      name.startsWith("DIRENV_") ||
+      (name.startsWith("DIRENV_") && name !== "DIRENV_CONFIG") ||
       name.startsWith("PROJECT_DEV_SHELL") ||
       name === "NIX_DIRENV_DID_FALLBACK"
     )
@@ -391,7 +526,14 @@ export function createProjectEnvironments({
       throw new Error("Session identity is required");
     return JSON.stringify([sessionID, root]);
   };
-  async function run(binary, args, cwd, env, signal, detail = {}) {
+  async function run(
+    binary,
+    args,
+    cwd,
+    env,
+    signal,
+    { command = [binary, ...args], ...detail } = {},
+  ) {
     const timeoutMs =
       args[0] === "export"
         ? preparationTimeoutMs
@@ -433,8 +575,8 @@ export function createProjectEnvironments({
       // this preparation its own process group while retaining stdlib limits.
       const grouped = process.platform === "linux";
       const invocation = detail.lock
-        ? [flock, "--exclusive", detail.lock, binary, ...args]
-        : [binary, ...args];
+        ? [flock, "--exclusive", detail.lock, ...command]
+        : command;
       const guarded = detail.readLock
         ? [flock, "--shared", detail.readLock, ...invocation]
         : invocation;
@@ -683,14 +825,15 @@ export function createProjectEnvironments({
     project,
     env,
     signal,
-    { forSelection = false } = {},
+    { forSelection = false, requireLocalEnvrc = false } = {},
   ) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const status = JSON.parse(
         await run(direnv, ["status", "--json"], project.cwd, env, signal),
       );
       const rc = status.state?.foundRC;
-      if (!rc) return null;
+      if (!rc || (requireLocalEnvrc && path.basename(rc.path) !== ".envrc"))
+        return null;
       const file = await realpath(rc.path);
       // direnv searches up to the filesystem root, so an ancestor `.envrc`
       // outside the configured boundary is discovered but never run here.
@@ -700,7 +843,10 @@ export function createProjectEnvironments({
           `${SELECTION_NEEDS_LOCAL_ENVRC}: ${file} is outside ${project.root}`,
         );
       }
-      if (rc.allowed === 0) return file;
+      const scope = project.flake && project.root ? project.root : project.cwd;
+      if (requireLocalEnvrc && !inside(scope, file)) return null;
+      if (rc.allowed === 0)
+        return { file, configDir: status.config?.ConfigDir };
       if (![1, 2].includes(rc.allowed))
         throw new Error("Unknown direnv approval state");
       const approval = new EnvironmentApprovalRequired(
@@ -709,7 +855,8 @@ export function createProjectEnvironments({
         await revision(file),
       );
       // direnv 2.37: Allowed=0, NotAllowed=1, explicitly Denied=2.
-      if (direnvApproval === "manual" || rc.allowed === 2) throw approval;
+      if (requireLocalEnvrc || direnvApproval === "manual" || rc.allowed === 2)
+        throw approval;
       if (!(await approval.isCurrent())) continue;
       signal?.throwIfAborted();
       await run(direnv, ["allow", file], project.cwd, env, signal, {
@@ -771,8 +918,7 @@ export function createProjectEnvironments({
     shell,
     signal,
     context = {},
-    retry = false,
-    allowCacheRefresh = true,
+    { retry = false, allowCacheRefresh = true, requireLocalEnvrc = false } = {},
   ) {
     if (shell !== undefined && !project.covered) throw new Error(OUTSIDE_ROOTS);
     if (!project.covered)
@@ -781,14 +927,17 @@ export function createProjectEnvironments({
       ...base,
       ...(shell === undefined ? {} : { PROJECT_DEV_SHELL: shell }),
     };
-    const envrc = await requireApproval(project, env, signal, {
+    const approvalScope = {
       forSelection: shell !== undefined,
-    });
-    if (envrc === null) {
+      requireLocalEnvrc,
+    };
+    const approval = await requireApproval(project, env, signal, approvalScope);
+    if (approval === null) {
       if (shell !== undefined) throw new Error(SELECTION_NEEDS_ENVRC);
       return { env: fallback(), reason: "no in-scope project .envrc" };
     }
-    let output;
+    const { file: envrc, configDir } = approval;
+    let prepared;
     const readLock = await consistencyLock(path.dirname(envrc));
     const hash = await revision(envrc);
     const definitions = [
@@ -829,6 +978,8 @@ export function createProjectEnvironments({
           envrc,
           hash,
           generation,
+          requireLocalEnvrc,
+          configDir,
           shell,
           system,
           direnv,
@@ -864,27 +1015,72 @@ export function createProjectEnvironments({
       throw error;
     }
     try {
-      output = await sharedPreparation(
+      prepared = await sharedPreparation(
         identity,
         signal,
         async (sharedSignal, preparationID) => {
-          const lock = await preparationLock(envrc);
-          return run(
-            direnv,
-            ["export", "json"],
-            project.cwd,
-            env,
-            sharedSignal,
-            {
-              ...context,
-              preparationID,
-              generation,
-              envrc,
-              approval: "approved",
-              lock,
-              readLock,
-            },
+          const detail = {
+            ...context,
+            preparationID,
+            generation,
+            envrc,
+            approval: "approved",
+            lock: await preparationLock(envrc),
+            readLock,
+          };
+          if (!requireLocalEnvrc)
+            return {
+              output: await run(
+                direnv,
+                ["export", "json"],
+                project.cwd,
+                env,
+                sharedSignal,
+                detail,
+              ),
+            };
+          if (!configDir)
+            throw new Error("direnv did not report its config directory");
+
+          const directory = await mkdtemp(
+            path.join(tmpdir(), "harbor-direnv-"),
           );
+          try {
+            const isolated = await configureIsolatedDirenv(
+              directory,
+              configDir,
+              env,
+            );
+            // Pass the real environment to the locked helper. The isolated
+            // store stays empty until the helper confirms live approval.
+            return {
+              output: await run(
+                direnv,
+                ["export", "json"],
+                project.cwd,
+                env,
+                sharedSignal,
+                {
+                  ...detail,
+                  command: [
+                    process.execPath,
+                    modulePath,
+                    "--strict-direnv-export",
+                    direnv,
+                    envrc,
+                    hash,
+                    configDir,
+                    isolated.DIRENV_CONFIG,
+                    isolated.XDG_DATA_HOME,
+                  ],
+                },
+              ),
+              directory,
+              isolated,
+            };
+          } finally {
+            await rm(directory, { recursive: true, force: true });
+          }
         },
         (receipt) =>
           onProgress?.({
@@ -899,9 +1095,8 @@ export function createProjectEnvironments({
       // Every waiter rechecks native approval and definition freshness. Source
       // watch invalidation is still handled inside each direnv export.
       if (
-        (await requireApproval(project, env, signal, {
-          forSelection: shell !== undefined,
-        })) !== envrc ||
+        (await requireApproval(project, env, signal, approvalScope))?.file !==
+          envrc ||
         (await revision(envrc)) !== hash
       )
         throw new Error(
@@ -925,7 +1120,11 @@ export function createProjectEnvironments({
           cacheReplacement &&
           JSON.stringify(after[0]) === JSON.stringify(before[0])
         ) {
-          return capture(project, shell, signal, context, retry, false);
+          return capture(project, shell, signal, context, {
+            retry,
+            requireLocalEnvrc,
+            allowCacheRefresh: false,
+          });
         }
         throw new Error(
           "Project environment changed during preparation; retry",
@@ -934,8 +1133,8 @@ export function createProjectEnvironments({
     } catch (error) {
       // A definition can change between status and export. Turn a revoked
       // approval into the same barrier; preserve unrelated evaluation errors.
-      // Recovery keeps the selection restriction so a vanishing local .envrc
-      // can never prompt for or auto-allow an ancestor on selection's behalf.
+      // Recheck with the same scope so a vanishing local .envrc cannot prompt
+      // for or auto-allow an ancestor excluded by the original request.
       if (
         ["CANCELLED", "TIMEOUT", "EXECUTION_OUTCOME_UNKNOWN"].includes(
           error.code,
@@ -952,15 +1151,24 @@ export function createProjectEnvironments({
           preparation: error.preparation,
         });
       }
-      await requireApproval(project, env, signal, {
-        forSelection: shell !== undefined,
-      });
+      await requireApproval(project, env, signal, approvalScope);
       throw error;
     }
-    const patch = JSON.parse(output);
+    const patch = JSON.parse(prepared.output);
     if (!patch || typeof patch !== "object" || Array.isArray(patch))
       throw new Error("Invalid direnv environment patch");
-    const watches = decodeWatches(patch.DIRENV_WATCHES);
+    let watches = decodeWatches(patch.DIRENV_WATCHES);
+    if (prepared.directory) {
+      // The isolated allow/deny paths and the undo diff are not usable by
+      // callers once the private store is gone.
+      watches = watches.filter(
+        ({ path: file }) => !inside(prepared.directory, file),
+      );
+      delete patch.DIRENV_WATCHES;
+      delete patch.DIRENV_DIFF;
+      for (const name of direnvConfigVars)
+        if (patch[name] === prepared.isolated[name]) delete patch[name];
+    }
     // Scan before validating the watches: a change after the scan fails the
     // validation below, so the generation always describes this export's inputs.
     // Use the final watch set, including inputs discovered by this export, so
@@ -1001,6 +1209,7 @@ export function createProjectEnvironments({
     return {
       env: Object.freeze(env),
       reason: null,
+      envrc,
       generation: createHash("sha256")
         .update(JSON.stringify([hash, shell, inputs]))
         .digest("hex"),
@@ -1008,6 +1217,7 @@ export function createProjectEnvironments({
   }
   return {
     list,
+    projectAt,
     async resolve({
       sessionID,
       cwd,
@@ -1017,6 +1227,7 @@ export function createProjectEnvironments({
       toolCallID,
       retry = false,
       rootEnvironment = false,
+      requireLocalEnvrc = false,
     }) {
       signal?.throwIfAborted();
       if (!["project", "bootstrap"].includes(environment))
@@ -1055,11 +1266,15 @@ export function createProjectEnvironments({
         !(await list(cwd, signal)).shells.includes(shell)
       )
         throw new Error("Selected shell is no longer in the flake");
-      const captured = await capture(project, shell, signal, context, retry);
+      const captured = await capture(project, shell, signal, context, {
+        retry,
+        requireLocalEnvrc,
+      });
       return {
         ...project,
         shell: shell ?? null,
         env: captured.env,
+        envrc: captured.envrc ?? null,
         fallback: captured.reason,
         generation: captured.generation,
       };

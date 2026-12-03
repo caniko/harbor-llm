@@ -72,6 +72,47 @@
     yaml.yaml = [".yaml" ".yml"];
     zig.zig = [".zig"];
   };
+
+  # Match src/lsp.mjs's OMP_BUILTIN_SELECTORS, including selector priority.
+  # OMP sees the shim basename. Ignore OMP's args: Harbor supplies its own.
+  ompBuiltinSelectors = {
+    rust-analyzer = "rust,rust-analyzer";
+    nixd = "nixd";
+    basedpyright = "basedpyright";
+    pyright = "pyright";
+    ruff = "ruff";
+    clangd = "clangd,c,cpp";
+    zls = "zls,zig";
+    gopls = "gopls,go";
+    typescript-language-server = "typescript-language-server,typescript";
+    svelte = "svelte";
+    vue-language-server = "vue-language-server,vue";
+    hls = "hls,haskell";
+    ocamllsp = "ocamllsp,ocaml";
+    elixirls = "elixirls,elixir";
+    jdtls = "jdtls,java";
+    kotlin-lsp = "kotlin-lsp,kotlin";
+    metals = "metals,scala";
+    solargraph = "solargraph,ruby";
+    lua-language-server = "lua-language-server,lua";
+    terraformls = "terraformls,terraform";
+    dartls = "dartls,dart";
+    texlab = "texlab,tex";
+    sourcekit-lsp = "sourcekit-lsp,swift";
+    intelephense = "intelephense,php";
+    omnisharp = "omnisharp,csharp";
+  };
+  ompShims = pkgs.runCommand "harbor-llm-omp-shims" {} ''
+    mkdir -p "$out/bin"
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (id: selectors: ''
+        cat > "$out/bin/${id}" <<'EOF'
+        #!${pkgs.runtimeShell}
+        exec ${lib.getExe cli} serve --trusted-only ${selectors}
+        EOF
+        chmod +x "$out/bin/${id}"
+      '')
+      ompBuiltinSelectors)}
+  '';
 in rec {
   inherit cli;
 
@@ -94,6 +135,18 @@ in rec {
       families;
     };
   };
+
+  # OMP invokes this command with the project directory.
+  ompProvider =
+    pkgs.runCommand "harbor-llm-omp-lsp" {
+      meta.mainProgram = "harbor-llm-omp-lsp";
+      nativeBuildInputs = [pkgs.makeWrapper];
+    } ''
+      makeWrapper ${lib.getExe cli} "$out/bin/harbor-llm-omp-lsp" \
+        --add-flags omp \
+        --set HARBOR_LLM_LSP_CLI ${lib.getExe cli} \
+        --set HARBOR_LLM_OMP_SHIMS ${ompShims}/bin
+    '';
 
   # OpenCode v2 plugin directory: plugins/opencode-lsp over the pinned
   # opencode-v2-lsp-support (MIT). Upstream is copied, not linked, so its

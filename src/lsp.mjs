@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Harbor LSP bridge. A project's Harbor LSP map is OpenCode `lsp` config: the
-// committed `.opencode/opencode.jsonc` plus the `OPENCODE_CONFIG_CONTENT` its
-// devshell exports. Harnesses that cannot read either from the project's
-// environment use this CLI:
+// Harbor LSP bridge. A project's Harbor LSP map layers its OpenCode config files
+// and the OPENCODE_CONFIG_CONTENT its devshell exports. Harnesses that cannot
+// read these from the project's environment use this CLI:
 //
 //   harbor-llm-lsp list [DIR]                  print {name: {command, extensions, env?, initialization?, fingerprint}}
-//   harbor-llm-lsp serve SELECTOR[,...] [DIR]  run the first server named SELECTOR or serving `.ext`
+//   harbor-llm-lsp omp [DIR]                   print OMP's project LSP overrides
+//   harbor-llm-lsp serve [--trusted-only] SELECTOR[,...] [DIR]
 //
 // `serve` gives agent harnesses an agent profile: AGENT_DEFAULTS under the
 // project map's `initialization` under the client's own initializationOptions,
@@ -21,34 +21,97 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { constants } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createProjectEnvironments } from "./project-environment.mjs";
 
 // OpenCode built-ins that Harbor declares without `extensions`.
 // ponytail: only the bare built-ins Harbor emits today; add a row when a profile adds one.
 const BUILTIN_EXTENSIONS = { rust: [".rs"], nixd: [".nix"] };
 
-function lspOf(text, source) {
-  if (!text) return {};
-  let lsp;
-  try {
-    lsp = JSON.parse(text).lsp;
-  } catch (error) {
-    console.error(`harbor-llm-lsp: ignoring ${source}: ${error.message}`);
-    return {};
+function parseJsonc(text) {
+  let json = "";
+  let previous;
+  let pendingComma = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n" && text[i] !== "\r") i++;
+      json += " ";
+      i--;
+      continue;
+    }
+    if (char === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) throw new Error("unterminated block comment");
+      json += " ";
+      i = end + 1;
+      continue;
+    }
+    if (" \t\n\r".includes(char)) {
+      json += char;
+      continue;
+    }
+    if (pendingComma && char !== "}" && char !== "]") json += ",";
+    pendingComma =
+      char === "," && previous !== undefined && !"{[,:".includes(previous);
+    if (!pendingComma) {
+      if (char === '"') {
+        const start = i++;
+        while (i < text.length && text[i] !== '"') {
+          i += text[i] === "\\" ? 2 : 1;
+        }
+        json += text.slice(start, i + 1);
+      } else {
+        json += char;
+      }
+    }
+    previous = char;
   }
-  return lsp && typeof lsp === "object" && !Array.isArray(lsp) ? lsp : {};
+  if (pendingComma) json += ",";
+  return JSON.parse(json);
 }
 
-// Merge like OpenCode: the devshell's OPENCODE_CONFIG_CONTENT outranks the
-// committed file, field by field per server.
-export function mergeLsp(file, shell) {
-  const merged = { ...file };
-  for (const [name, entry] of Object.entries(shell))
-    merged[name] = { ...merged[name], ...entry };
-  const servers = {};
-  for (const [name, entry] of Object.entries(merged)) {
-    if (!entry || entry.disabled) continue;
+function lspOf(text, source) {
+  if (text === undefined) return undefined;
+  let lsp;
+  try {
+    lsp = parseJsonc(text)?.lsp;
+  } catch (error) {
+    console.error(`harbor-llm-lsp: ignoring ${source}: ${error.message}`);
+    return undefined;
+  }
+  return lsp === false || isObject(lsp) ? lsp : undefined;
+}
+
+// Later layers override fields, not whole server entries.
+function mergeLspState(layers) {
+  const merged = new Map();
+  let allDisabled = false;
+  for (const layer of layers) {
+    if (layer === false) {
+      merged.clear();
+      allDisabled = true;
+      continue;
+    }
+    if (!isObject(layer)) continue;
+    allDisabled = false;
+    for (const [name, entry] of Object.entries(layer)) {
+      if (entry === false || isObject(entry)) {
+        merged.set(name, {
+          ...merged.get(name),
+          ...(entry === false ? { disabled: true } : entry),
+        });
+      }
+    }
+  }
+  const servers = new Map();
+  const disabled = new Set();
+  for (const [name, entry] of merged) {
+    if (entry.disabled) {
+      disabled.add(name);
+      continue;
+    }
     const extensions = entry.extensions ?? BUILTIN_EXTENSIONS[name];
     if (
       !Array.isArray(entry.command) ||
@@ -60,14 +123,18 @@ export function mergeLsp(file, shell) {
       );
       continue;
     }
-    servers[name] = {
+    servers.set(name, {
       command: entry.command,
       extensions,
       ...(entry.env && { env: entry.env }),
       ...(entry.initialization && { initialization: entry.initialization }),
-    };
+    });
   }
-  return servers;
+  return { servers: Object.fromEntries(servers), disabled, allDisabled };
+}
+
+export function mergeLsp(...layers) {
+  return mergeLspState(layers).servers;
 }
 
 // What agents need from a server: diagnostics and navigation for files they
@@ -146,8 +213,11 @@ export function injectInitialize(input, output, options) {
 
 export function pick(servers, selectors) {
   for (const selector of selectors) {
-    if (!selector.startsWith(".") && servers[selector])
-      return [selector, servers[selector]];
+    if (!selector.startsWith(".")) {
+      if (Object.hasOwn(servers, selector))
+        return [selector, servers[selector]];
+      continue;
+    }
     const found = Object.entries(servers).find(([, server]) =>
       server.extensions.includes(selector),
     );
@@ -156,36 +226,193 @@ export function pick(servers, selectors) {
   return undefined;
 }
 
-export async function resolveLsp(dir, environments) {
-  const cwd = path.resolve(dir);
-  // Like OpenCode outside a devshell: an unapproved or broken environment
-  // still serves the committed file's servers.
-  // No session: shell selection never applies, so the project default does.
-  const project = await environments
-    .resolve({ sessionID: "harbor-llm-lsp", cwd })
-    .catch((error) => {
-      console.error(
-        `harbor-llm-lsp: project environment unavailable in ${cwd}: ${error.message}`,
-      );
-      return { flake: false, env: process.env };
-    });
-  // A covered root without flake.nix is only the trust boundary, not the project.
-  const root = project.flake ? project.root : cwd;
-  const file = await readFile(
-    path.join(root, ".opencode", "opencode.jsonc"),
-    "utf8",
-  ).catch((error) =>
-    error.code === "ENOENT" ? undefined : Promise.reject(error),
-  );
-  return {
-    root,
-    env: project.env,
-    servers: mergeLsp(
-      lspOf(file, ".opencode/opencode.jsonc"),
-      lspOf(project.env.OPENCODE_CONFIG_CONTENT, "OPENCODE_CONFIG_CONTENT"),
-    ),
-  };
+const PROJECT_CONFIGS = [
+  "opencode.json",
+  "opencode.jsonc",
+  ".opencode/opencode.json",
+  ".opencode/opencode.jsonc",
+];
+
+// Match nix/lsp.nix's shim selector priority, not the project's key order.
+const OMP_BUILTIN_SELECTORS = [
+  ["rust-analyzer", ["rust", "rust-analyzer"]],
+  ["nixd", ["nixd"]],
+  ["basedpyright", ["basedpyright"]],
+  ["pyright", ["pyright"]],
+  ["ruff", ["ruff"]],
+  ["clangd", ["clangd", "c", "cpp"]],
+  ["zls", ["zls", "zig"]],
+  ["gopls", ["gopls", "go"]],
+  ["typescript-language-server", ["typescript-language-server", "typescript"]],
+  ["svelte", ["svelte"]],
+  ["vue-language-server", ["vue-language-server", "vue"]],
+  ["hls", ["hls", "haskell"]],
+  ["ocamllsp", ["ocamllsp", "ocaml"]],
+  ["elixirls", ["elixirls", "elixir"]],
+  ["jdtls", ["jdtls", "java"]],
+  ["kotlin-lsp", ["kotlin-lsp", "kotlin"]],
+  ["metals", ["metals", "scala"]],
+  ["solargraph", ["solargraph", "ruby"]],
+  ["lua-language-server", ["lua-language-server", "lua"]],
+  ["terraformls", ["terraformls", "terraform"]],
+  ["dartls", ["dartls", "dart"]],
+  ["texlab", ["texlab", "tex"]],
+  ["sourcekit-lsp", ["sourcekit-lsp", "swift"]],
+  ["intelephense", ["intelephense", "php"]],
+  ["omnisharp", ["omnisharp", "csharp"]],
+];
+const aliasToOmpId = new Map(
+  OMP_BUILTIN_SELECTORS.flatMap(([id, selectors]) =>
+    selectors.map((name) => [name, id]),
+  ),
+);
+
+const insideDir = (parent, child) =>
+  child === parent || child.startsWith(`${parent}${path.sep}`);
+
+function cleanBaseline(env) {
+  const baseline = { ...env };
+  delete baseline.OPENCODE_CONFIG_CONTENT;
+  return baseline;
 }
+
+export async function resolveLsp(
+  dir,
+  environments,
+  { requireLocalEnvrc = false, signal } = {},
+) {
+  const cwd = path.resolve(dir);
+  // An unavailable environment does not hide the project's file configuration.
+  // No session: shell selection never applies, so the project default does.
+  let project;
+  try {
+    project = await environments.resolve({
+      sessionID: "harbor-llm-lsp",
+      cwd,
+      requireLocalEnvrc,
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    console.error(
+      `harbor-llm-lsp: project environment unavailable in ${cwd}: ${error.message}`,
+    );
+    const discovered =
+      typeof environments.projectAt === "function"
+        ? await environments.projectAt(cwd).catch(() => null)
+        : null;
+    project = {
+      flake: discovered?.flake ?? false,
+      root: discovered?.root ?? null,
+      cwd: discovered?.cwd ?? cwd,
+      covered: discovered?.covered ?? false,
+      fallback: error.message,
+      env: cleanBaseline(process.env),
+    };
+  }
+  // A covered root without flake.nix is only the trust boundary, not the project.
+  const root =
+    project.flake && project.root ? project.root : (project.cwd ?? cwd);
+  const trusted = Boolean(
+    project.covered &&
+    project.fallback === null &&
+    project.envrc &&
+    insideDir(root, project.envrc),
+  );
+  const layers = [];
+  for (const file of PROJECT_CONFIGS) {
+    try {
+      layers.push(
+        lspOf(
+          await readFile(path.join(root, file), { encoding: "utf8", signal }),
+          file,
+        ),
+      );
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  layers.push(
+    lspOf(project.env.OPENCODE_CONFIG_CONTENT, "OPENCODE_CONFIG_CONTENT"),
+  );
+  return { cwd, root, env: project.env, trusted, ...mergeLspState(layers) };
+}
+
+// Detect changes to the server `serve` would run. Direnv bookkeeping moves
+// with file mtimes alone, so it stays out of the comparison.
+function serverFingerprint(env, server) {
+  const effective = Object.entries({ ...env, ...server.env }).filter(
+    ([name]) => !name.startsWith("DIRENV_"),
+  );
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        server.command,
+        effective,
+        server.initialization ?? null,
+      ]),
+    )
+    .digest("hex");
+}
+
+function formatOmpConfig({
+  cwd,
+  env,
+  trusted,
+  servers,
+  disabled,
+  allDisabled,
+}) {
+  if (allDisabled) return { disabled: true };
+  const ompServers = Object.create(null);
+  if (trusted) {
+    const shimsDir = process.env.HARBOR_LLM_OMP_SHIMS;
+    const cliPath = process.env.HARBOR_LLM_LSP_CLI;
+    const claimed = new Set();
+    const direct = (harborName) => {
+      const args = ["serve", "--trusted-only", harborName, cwd];
+      if (!cliPath) args.unshift(fileURLToPath(import.meta.url));
+      return { command: cliPath ?? process.execPath, args };
+    };
+    const metadata = (server) => ({
+      fileTypes: server.extensions,
+      rootMarkers: ["."],
+      fingerprint: serverFingerprint(env, server),
+    });
+    for (const [ompId, selectors] of OMP_BUILTIN_SELECTORS) {
+      const harborName = selectors.find((name) => Object.hasOwn(servers, name));
+      if (harborName === undefined) continue;
+      claimed.add(harborName);
+      const shim = shimsDir && path.join(shimsDir, ompId);
+      ompServers[ompId] = {
+        ...(shim && existsSync(shim) ? { command: shim } : direct(harborName)),
+        ...metadata(servers[harborName]),
+      };
+    }
+    for (const [harborName, server] of Object.entries(servers)) {
+      if (claimed.has(harborName)) continue;
+      let ompId = harborName;
+      // Rust's alias can claim the canonical ID before its namesake.
+      if (Object.hasOwn(ompServers, ompId)) {
+        do {
+          ompId += "-harbor";
+        } while (
+          Object.hasOwn(servers, ompId) ||
+          Object.hasOwn(ompServers, ompId)
+        );
+      }
+      ompServers[ompId] = { ...direct(harborName), ...metadata(server) };
+    }
+  }
+  for (const harborName of disabled) {
+    const ompId = aliasToOmpId.get(harborName) ?? harborName;
+    if (!Object.hasOwn(ompServers, ompId))
+      ompServers[ompId] = { disabled: true };
+  }
+  return Object.keys(ompServers).length ? { servers: ompServers } : {};
+}
+
+const PROCESS_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 async function main([command, ...args]) {
   const options = JSON.parse(
@@ -196,44 +423,68 @@ async function main([command, ...args]) {
     ? createProjectEnvironments({
         ...options,
         direnvApproval: "manual",
-        baseline: process.env,
+        baseline: cleanBaseline(process.env),
       })
     : {
         resolve: async () => {
           throw new Error("no lsp.roots configured");
         },
       };
-  if (command === "list") {
-    // The fingerprint hashes the command and environment `serve` would run, so
-    // callers that share a server notice a changed devshell (a toolchain bump
-    // may change only PATH under a bare `rust-analyzer` command). direnv's own
-    // DIRENV_* bookkeeping moves with file mtimes alone, so it stays out.
-    const { env, servers } = await resolveLsp(
-      args[0] ?? process.cwd(),
-      environments,
-    );
-    for (const server of Object.values(servers)) {
-      const effective = Object.entries({ ...env, ...server.env }).filter(
-        ([name]) => !name.startsWith("DIRENV_"),
-      );
-      server.fingerprint = createHash("sha256")
-        .update(JSON.stringify([server.command, effective]))
-        .digest("hex");
+  const resolveProject = async (dir, requireLocalEnvrc) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancel = () => controller.abort();
+    for (const name of PROCESS_SIGNALS) process.on(name, cancel);
+    try {
+      const project = await resolveLsp(dir ?? process.cwd(), environments, {
+        requireLocalEnvrc,
+        signal,
+      });
+      signal.throwIfAborted();
+      return project;
+    } finally {
+      for (const name of PROCESS_SIGNALS) process.off(name, cancel);
     }
+  };
+  if (command === "list") {
+    const { env, servers } = await resolveProject(args[0]);
+    for (const server of Object.values(servers))
+      server.fingerprint = serverFingerprint(env, server);
     process.stdout.write(`${JSON.stringify(servers)}\n`);
     return;
   }
-  if (command !== "serve" || !args[0])
-    throw new Error(
-      "usage: harbor-llm-lsp list [DIR] | serve SELECTOR[,...] [DIR]",
+  if (command === "omp") {
+    const config = formatOmpConfig(await resolveProject(args[0], true));
+    process.stdout.write(`${JSON.stringify(config)}\n`);
+    return;
+  }
+  const usage =
+    "usage: harbor-llm-lsp list [DIR] | omp [DIR] | serve [--trusted-only] SELECTOR[,...] [DIR]";
+  if (command !== "serve") throw new Error(usage);
+  const trustedOnly = args[0] === "--trusted-only";
+  const [selectorArg, dir, ...extra] = trustedOnly ? args.slice(1) : args;
+  if (
+    !selectorArg ||
+    selectorArg.startsWith("--") ||
+    dir?.startsWith("--") ||
+    extra.length
+  )
+    throw new Error(usage);
+  const { root, env, trusted, servers, disabled, allDisabled } =
+    await resolveProject(dir, trustedOnly);
+  if (allDisabled) throw new Error(`Harbor LSP is disabled in ${root}`);
+  if (trustedOnly && !trusted)
+    throw new Error(`project is not trusted for Harbor LSP in ${root}`);
+  const selectors = selectorArg.split(",");
+  const [name, server] = pick(servers, selectors) ?? [];
+  if (!server) {
+    const blocked = selectors.find(
+      (selector) => !selector.startsWith(".") && disabled.has(selector),
     );
-  const { root, env, servers } = await resolveLsp(
-    args[1] ?? process.cwd(),
-    environments,
-  );
-  const [name, server] = pick(servers, args[0].split(",")) ?? [];
-  if (!server)
-    throw new Error(`no Harbor LSP server for ${args[0]} in ${root}`);
+    if (blocked)
+      throw new Error(`Harbor LSP server ${blocked} is disabled in ${root}`);
+    throw new Error(`no Harbor LSP server for ${selectorArg} in ${root}`);
+  }
   const initialization =
     process.env.HARBOR_LLM_LSP_PROFILE === "editor"
       ? server.initialization
@@ -248,15 +499,15 @@ async function main([command, ...args]) {
   // stdout carries the protocol: the server owns it from here.
   const child = spawn(argv[0], argv.slice(1), {
     cwd: root,
-    env: { ...env, ...server.env },
-    stdio: [initialization ? "pipe" : "inherit", "inherit", "inherit"],
+    env: server.env ? { ...env, ...server.env } : env,
+    stdio: initialization ? ["pipe", "inherit", "inherit"] : "inherit",
   });
   if (initialization) {
     // A server that exits mid-write must still report its own exit status.
     child.stdin.on("error", () => process.stdin.unpipe(child.stdin));
     injectInitialize(process.stdin, child.stdin, initialization);
   }
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+  for (const signal of PROCESS_SIGNALS)
     process.on(signal, () => child.kill(signal));
   child.on("error", (error) => {
     console.error(`harbor-llm-lsp: cannot start ${name}: ${error.message}`);

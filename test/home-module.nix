@@ -65,6 +65,7 @@
       };
     };
   };
+  omp = evaluate {programs.harborLlm.lsp.roots = ["/"];};
 in
   assert disabled.programs.opencode.settings == {} && disabled.assertions == [];
   assert lib.all (a: a.assertion) (v1.assertions ++ v2.assertions);
@@ -72,11 +73,52 @@ in
   assert v1.programs.opencode.settings ? plugin && !(v1.programs.opencode.settings ? plugins);
   assert v2.programs.opencode.settings ? plugins && !(v2.programs.opencode.settings ? plugin);
   assert (builtins.head v2.programs.opencode.settings.plugins).options.roots == ["/workspaces/example"];
-    pkgs.runCommand "harbor-llm-home-module" {nativeBuildInputs = [pkgs.jq pkgs.nodejs];} ''
+    pkgs.runCommand "harbor-llm-home-module" {nativeBuildInputs = [pkgs.direnv pkgs.jq pkgs.nodejs];} ''
       cli=${lib.getExe disabled.programs.harborLlm.lsp.cli}
       jq -e --arg cli "$cli" '.lspServers["harbor-rust"] == {command: $cli, args: ["serve", ".rs"], extensionToLanguage: {".rs": "rust"}}
         and .lspServers["harbor-javascript"].extensionToLanguage[".tsx"] == "typescriptreact"' \
         ${disabled.programs.harborLlm.lsp.claudeCodePlugin}/.claude-plugin/plugin.json
+      (
+        provider=${lib.getExe omp.programs.harborLlm.lsp.ompProvider}
+        cli=${lib.getExe omp.programs.harborLlm.lsp.cli}
+        export HOME="$PWD/omp-home" XDG_CONFIG_HOME="$PWD/omp-home/config" XDG_DATA_HOME="$PWD/omp-home/data"
+        mkdir -p "$HOME" omp/project/.opencode omp/project/src
+        printf '%s\n' '{ outputs = _: {}; }' > omp/project/flake.nix
+        printf '%s\n' 'export HARBOR_LSP_TEST=approved' > omp/project/.envrc
+        cat > omp/project/opencode.json <<'EOF'
+      {"lsp": {
+        "rust": {"command": ["node", "-p", "'rust:' + process.env.HARBOR_LSP_TEST"], "extensions": [".rs", ".ron"]},
+        "typescript": {"command": ["node", "-p", "'ts:' + process.env.HARBOR_LSP_TEST"], "extensions": [".ts"]},
+        "cpp": {"command": ["node", "-p", "'cpp:' + process.env.HARBOR_LSP_TEST"], "extensions": [".cpp"]},
+        "c": {"command": ["node", "-p", "'c:' + process.env.HARBOR_LSP_TEST"], "extensions": [".c"]},
+        "pkl": {"command": ["node", "-p", "'pkl:' + process.env.HARBOR_LSP_TEST"], "extensions": [".pkl"]}
+      }}
+      EOF
+        "$provider" omp/project/src | jq -e '. == {}'
+        echo '{"lsp": false}' > omp/project/.opencode/opencode.jsonc
+        "$provider" omp/project/src | jq -e '. == {disabled: true}'
+        rm omp/project/.opencode/opencode.jsonc
+        direnv allow "$PWD/omp/project"
+        root="$PWD/omp/project"
+        config=$("$provider" "$root/src")
+        for pair in rust-analyzer:rust typescript-language-server:ts clangd:c; do
+          id="''${pair%:*}"
+          shim=$(jq -er --arg id "$id" '.servers[$id] | select(keys == ["command", "fileTypes", "fingerprint", "rootMarkers"] and .rootMarkers == ["."] and (.fingerprint | test("^[a-f0-9]{64}$"))) | .command' <<< "$config")
+          [ "$(cd "$root" && "$shim" --omp-native-arg)" = "''${pair#*:}:approved" ]
+        done
+        jq -e --arg cli "$cli" --arg cwd "$root/src" '
+          .servers["rust-analyzer"].fileTypes == [".rs", ".ron"]
+          and .servers.clangd.fileTypes == [".c"]
+          and (.servers.cpp | .args == ["serve", "--trusted-only", "cpp", $cwd] and .command == $cli and .fileTypes == [".cpp"])
+        ' <<< "$config"
+        [ "$("$cli" serve --trusted-only cpp "$root")" = "cpp:approved" ]
+        jq -e --arg cli "$cli" --arg cwd "$root/src" '
+          .servers.pkl | (.fingerprint | test("^[a-f0-9]{64}$"))
+            and del(.fingerprint) == {command: $cli, args: ["serve", "--trusted-only", "pkl", $cwd],
+                                      fileTypes: [".pkl"], rootMarkers: ["."]}
+        ' <<< "$config"
+        [ "$("$cli" serve --trusted-only pkl "$root")" = "pkl:approved" ]
+      )
       ext=${disabled.programs.harborLlm.lsp.vscodeExtension}
       grep -qF "\"$cli\"" $ext/extension.js
       node -e 'require.resolve("vscode-languageclient/node", {paths: [process.argv[1]]})' $ext

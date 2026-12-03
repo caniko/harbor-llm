@@ -88,7 +88,7 @@ in {
         type = lib.types.listOf lib.types.str;
         default = lib.mapAttrsToList (_: project: project.root) cfg.projects;
         defaultText = lib.literalExpression "project roots from programs.harborLlm.projects";
-        description = "Absolute roots inside which an already approved `.envrc` may run to resolve a project's Harbor LSP map. Elsewhere only the committed `.opencode/opencode.jsonc` applies. Never approves an `.envrc`.";
+        description = "Absolute roots inside which an already approved `.envrc` may run to resolve a project's Harbor LSP map. Elsewhere only project files apply: `opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, and `.opencode/opencode.jsonc`. Never approves an `.envrc`.";
       };
       wrapper = lib.mkOption {
         type = lib.types.listOf lib.types.str;
@@ -107,6 +107,12 @@ in {
         readOnly = true;
         default = lsp.claudeCodePlugin;
         description = "Claude Code plugin directory serving Harbor LSP servers; load it with CLAUDE_CODE_PLUGIN_DIRS.";
+      };
+      ompProvider = lib.mkOption {
+        type = lib.types.package;
+        readOnly = true;
+        default = lsp.ompProvider;
+        description = "OMP project LSP discovery command. Set PI_LSP_CONFIG_COMMAND to its executable to serve trusted Harbor servers alongside OMP's native defaults.";
       };
       opencodePlugin = lib.mkOption {
         type = lib.types.package;
