@@ -15,14 +15,17 @@
 // The environment comes from the same project-environment resolver as the
 // OpenCode adapter, from HARBOR_LLM_LSP_OPTIONS (a JSON file). It never
 // approves an `.envrc`.
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { constants } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { createProjectEnvironments } from "./project-environment.mjs";
+
+const execFileAsync = promisify(execFile);
 
 // OpenCode built-ins that Harbor declares without `extensions`.
 // ponytail: only the bare built-ins Harbor emits today; add a row when a profile adds one.
@@ -138,7 +141,21 @@ export function mergeLsp(...layers) {
 }
 
 // What agents need from a server: diagnostics and navigation for files they
-// edit on disk, without background work they never read.
+// edit on disk, without background indexing, inlay hints, or unbounded caches
+// they never read.
+const PYTHON_AGENT_ANALYSIS = {
+  autoSearchPaths: true,
+  diagnosticMode: "openFilesOnly",
+  useLibraryCodeForTypes: true,
+  exclude: [
+    "**/projects",
+    "**/target",
+    "**/node_modules",
+    "**/.venv",
+    "**/__pycache__",
+  ],
+};
+
 export const AGENT_DEFAULTS = {
   rust: {
     // Agents run `cargo check` themselves, under admission; flycheck would
@@ -146,10 +163,106 @@ export const AGENT_DEFAULTS = {
     checkOnSave: false,
     cachePriming: { enable: false },
     // Agents write files without didChange.
-    files: { watcher: "server" },
+    files: {
+      watcher: "server",
+      excludeDirs: [".git", "target", ".direnv", "node_modules", "projects"],
+    },
+    // Cap salsa's in-memory query cache so large workspaces stay bounded.
+    lru: { capacity: 64 },
+    cargo: { buildScripts: { rebuildOnSave: false } },
+    lens: { enable: false },
     numThreads: 4,
   },
+  typescript: {
+    maxTsServerMemory: 1536,
+    tsserver: { disableAutomaticTypingAcquisition: true },
+    preferences: {
+      includeInlayParameterNameHints: "none",
+      includeInlayParameterNameHintsWhenArgumentMatchesName: false,
+      includeInlayFunctionParameterTypeHints: false,
+      includeInlayVariableTypeHints: false,
+      includeInlayPropertyDeclarationTypeHints: false,
+      includeInlayFunctionLikeReturnTypeHints: false,
+      includeInlayEnumMemberValueHints: false,
+    },
+  },
+  basedpyright: {
+    basedpyright: { analysis: PYTHON_AGENT_ANALYSIS },
+  },
+  pyright: {
+    python: { analysis: PYTHON_AGENT_ANALYSIS },
+  },
+  gopls: {
+    memoryMode: "DegradeClosed",
+    staticcheck: false,
+  },
 };
+
+const AGENT_DEFAULT_ALIASES = {
+  "rust-analyzer": "rust",
+  "typescript-language-server": "typescript",
+  go: "gopls",
+};
+
+export function agentDefaultsFor(name) {
+  return AGENT_DEFAULTS[AGENT_DEFAULT_ALIASES[name] ?? name];
+}
+
+const LSPMUX_SUPPORTED_SERVERS = new Set(["rust-analyzer"]);
+const LSPMUX_STATUS_TIMEOUT_MS = 1000;
+
+function findExecutableOnPath(binary, envPath) {
+  if (!binary || !envPath) return null;
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binary);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Wrap a supported server command through a running `lspmux` daemon so
+ * concurrent agent and editor sessions share one server per (binary, root).
+ * Returns `{ argv, env, multiplexed }` and falls back cleanly when lspmux is
+ * disabled, missing, or stopped.
+ */
+export async function resolveLspmuxCommand(command, options = {}, env = {}) {
+  const passthrough = { argv: command, env: {}, multiplexed: false };
+  if (!Array.isArray(command) || !command.length) return passthrough;
+  if (
+    env.HARBOR_LLM_LSP_DISABLE_LSPMUX === "1" ||
+    env.HARBOR_LLM_LSP_DISABLE_LSPMUX === "true" ||
+    process.env.HARBOR_LLM_LSP_DISABLE_LSPMUX === "1" ||
+    process.env.HARBOR_LLM_LSP_DISABLE_LSPMUX === "true"
+  ) {
+    return passthrough;
+  }
+  const base = path.basename(command[0]).replace(/\.exe$/i, "");
+  if (!LSPMUX_SUPPORTED_SERVERS.has(base)) return passthrough;
+  const lspmux =
+    (typeof options.lspmux === "string" &&
+    options.lspmux &&
+    existsSync(options.lspmux)
+      ? options.lspmux
+      : null) ?? findExecutableOnPath("lspmux", env.PATH ?? process.env.PATH);
+  if (!lspmux) return passthrough;
+  try {
+    await execFileAsync(lspmux, ["status"], {
+      env,
+      timeout: LSPMUX_STATUS_TIMEOUT_MS,
+      windowsHide: true,
+    });
+  } catch {
+    return passthrough;
+  }
+  const extraArgs = command.slice(1);
+  return {
+    argv: [lspmux, "client", ...(extraArgs.length ? ["--", ...extraArgs] : [])],
+    env: { LSPMUX_SERVER: command[0] },
+    multiplexed: true,
+  };
+}
 
 const isObject = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -488,18 +601,27 @@ async function main([command, ...args]) {
   const initialization =
     process.env.HARBOR_LLM_LSP_PROFILE === "editor"
       ? server.initialization
-      : merge(AGENT_DEFAULTS[name], server.initialization);
+      : merge(agentDefaultsFor(name), server.initialization);
+  const effectiveEnv = server.env ? { ...env, ...server.env } : env;
+  const mux = await resolveLspmuxCommand(server.command, options, effectiveEnv);
   // The wrapper is a user-systemd scope: without a user bus (a sandboxed
-  // harness) it cannot start, and a server run directly beats none.
+  // harness) it cannot start, and a server run directly beats none. A client
+  // routed through lspmux is a thin proxy; lspmux owns the server process.
   const socket =
     /unix:path=([^,;]+)/.exec(env.DBUS_SESSION_BUS_ADDRESS ?? "")?.[1] ??
     (env.XDG_RUNTIME_DIR && path.join(env.XDG_RUNTIME_DIR, "bus"));
   const bus = Boolean(socket) && existsSync(socket);
-  const argv = [...(bus ? (options.wrapper ?? []) : []), ...server.command];
+  const argv = [
+    ...(!mux.multiplexed && bus ? (options.wrapper ?? []) : []),
+    ...mux.argv,
+  ];
+  const childEnv = mux.multiplexed
+    ? { ...effectiveEnv, ...mux.env }
+    : effectiveEnv;
   // stdout carries the protocol: the server owns it from here.
   const child = spawn(argv[0], argv.slice(1), {
     cwd: root,
-    env: server.env ? { ...env, ...server.env } : env,
+    env: childEnv,
     stdio: initialization ? ["pipe", "inherit", "inherit"] : "inherit",
   });
   if (initialization) {

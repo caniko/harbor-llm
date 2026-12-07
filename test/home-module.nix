@@ -180,6 +180,22 @@ in
         assert.ok(warm.client.running && warm.client !== cold.client);
         assert.equal((await idle.diagnostics(project + "/a.z")).file?.[0]?.message, "BAD is not allowed");
         await idle.shutdown();
+        // Starting a new server past maxActiveServers evicts the least recently used one.
+        (await import("node:fs")).writeFileSync(project + "/a.w", "OK");
+        const capped = new LspManager(resolveSettings(project, {
+          maxActiveServers: 1,
+          lsp: {
+            first: {command: [process.execPath, process.argv[3]], extensions: [".z"]},
+            second: {command: [process.execPath, process.argv[3]], extensions: [".w"]},
+          },
+        }), project);
+        const [firstClient] = await capped.sync(project + "/a.z");
+        assert.ok(firstClient.client.running);
+        const [secondClient] = await capped.sync(project + "/a.w");
+        assert.ok(secondClient.client.running);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.equal(firstClient.client.running, false);
+        await capped.shutdown();
         // A server that cannot start leaves the file unchecked, not clean, and
         // the edit result says so.
         const gone = {gone: {command: ["/nonexistent/lsp"], extensions: [".z"]}};

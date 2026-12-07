@@ -22,14 +22,16 @@ self: {
   lsp = import ./lsp.nix {
     inherit pkgs;
     inherit (cfg) package;
-    options = {
-      inherit (cfg.lsp) roots wrapper;
-      direnv = lib.getExe pkgs.direnv;
-      nix = lib.getExe pkgs.nix;
-      setsid = "${pkgs.util-linux}/bin/setsid";
-      flock = "${pkgs.util-linux}/bin/flock";
-      system = pkgs.stdenv.hostPlatform.system;
-    };
+    options =
+      {
+        inherit (cfg.lsp) roots wrapper;
+        direnv = lib.getExe pkgs.direnv;
+        nix = lib.getExe pkgs.nix;
+        setsid = "${pkgs.util-linux}/bin/setsid";
+        flock = "${pkgs.util-linux}/bin/flock";
+        system = pkgs.stdenv.hostPlatform.system;
+      }
+      // lib.optionalAttrs (cfg.lsp.lspmux != null) {inherit (cfg.lsp) lspmux;};
   };
   opencodeSettings =
     if cfg.opencode.apiVersion == "v1"
@@ -95,6 +97,12 @@ in {
         default = [];
         example = ["systemd-run" "--user" "--scope" "--quiet" "--collect" "--slice=agent-lsp.slice" "-p" "MemoryMax=8G" "--"];
         description = "Argv prefix `harbor-llm-lsp serve` runs each server under, such as a systemd scope with its own memory limit, so a runaway server cannot take its harness down with it.";
+      };
+      lspmux = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/current-system/sw/bin/lspmux";
+        description = "Optional absolute path to `lspmux`. When set (or when `lspmux` is on PATH) and `lspmux status` succeeds, `harbor-llm-lsp serve` multiplexes supported servers such as `rust-analyzer` through it using each project's resolved binary path.";
       };
       cli = lib.mkOption {
         type = lib.types.package;

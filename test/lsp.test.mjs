@@ -21,10 +21,12 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   AGENT_DEFAULTS,
+  agentDefaultsFor,
   injectInitialize,
   mergeLsp,
   pick,
   resolveLsp,
+  resolveLspmuxCommand,
 } from "../src/lsp.mjs";
 import { PassThrough } from "node:stream";
 import { createProjectEnvironments } from "../src/project-environment.mjs";
@@ -986,4 +988,84 @@ test("serve merges the agent profile into initialize and passes the rest through
   );
   assert.equal(options.files.watcher, "server");
   assert.equal(text.slice(header.length + 4 + length), later);
+});
+
+test("agentDefaultsFor resolves canonical names and aliases with memory bounds", () => {
+  assert.deepEqual(agentDefaultsFor("rust-analyzer"), AGENT_DEFAULTS.rust);
+  assert.equal(agentDefaultsFor("rust").lru.capacity, 64);
+  assert.equal(agentDefaultsFor("rust").lens.enable, false);
+  assert.equal(
+    agentDefaultsFor("rust").cargo.buildScripts.rebuildOnSave,
+    false,
+  );
+  assert.ok(agentDefaultsFor("rust").files.excludeDirs.includes("projects"));
+  assert.deepEqual(
+    agentDefaultsFor("typescript-language-server"),
+    AGENT_DEFAULTS.typescript,
+  );
+  assert.equal(agentDefaultsFor("typescript").maxTsServerMemory, 1536);
+  assert.equal(
+    agentDefaultsFor("typescript").preferences.includeInlayParameterNameHints,
+    "none",
+  );
+  assert.equal(
+    agentDefaultsFor("basedpyright").basedpyright.analysis.diagnosticMode,
+    "openFilesOnly",
+  );
+  assert.equal(agentDefaultsFor("go").memoryMode, "DegradeClosed");
+  assert.equal(agentDefaultsFor("gopls").staticcheck, false);
+  assert.equal(agentDefaultsFor("unknown-server"), undefined);
+});
+
+test("resolveLspmuxCommand wraps rust-analyzer only when lspmux is running and enabled", async (t) => {
+  const dir = await realpath(
+    await mkdtemp(path.join(tmpdir(), "harbor-lspmux-")),
+  );
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runningMux = path.join(dir, "lspmux-ok");
+  const stoppedMux = path.join(dir, "lspmux-down");
+  await writeFile(
+    runningMux,
+    `#!/bin/sh\n[ "$1" = "status" ] && exit 0\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  await writeFile(stoppedMux, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+  const ra = ["/nix/store/abc-rust/bin/rust-analyzer", "--log-file", "/tmp/x"];
+  const wrapped = await resolveLspmuxCommand(ra, { lspmux: runningMux }, {});
+  assert.equal(wrapped.multiplexed, true);
+  assert.deepEqual(wrapped.argv, [
+    runningMux,
+    "client",
+    "--",
+    "--log-file",
+    "/tmp/x",
+  ]);
+  assert.deepEqual(wrapped.env, { LSPMUX_SERVER: ra[0] });
+
+  const noArgs = await resolveLspmuxCommand(
+    ["/nix/store/abc-rust/bin/rust-analyzer"],
+    { lspmux: runningMux },
+    {},
+  );
+  assert.deepEqual(noArgs.argv, [runningMux, "client"]);
+
+  const disabled = await resolveLspmuxCommand(
+    ra,
+    { lspmux: runningMux },
+    { HARBOR_LLM_LSP_DISABLE_LSPMUX: "1" },
+  );
+  assert.equal(disabled.multiplexed, false);
+  assert.deepEqual(disabled.argv, ra);
+
+  const stopped = await resolveLspmuxCommand(ra, { lspmux: stoppedMux }, {});
+  assert.equal(stopped.multiplexed, false);
+  assert.deepEqual(stopped.argv, ra);
+
+  const other = await resolveLspmuxCommand(
+    ["/nix/store/abc-nixd/bin/nixd"],
+    { lspmux: runningMux },
+    {},
+  );
+  assert.equal(other.multiplexed, false);
 });

@@ -1,24 +1,29 @@
---- a/src/config.ts
-+++ b/src/config.ts
-@@ -19,6 +19,8 @@
+diff -ruN a/src/config.ts b/src/config.ts
+--- a/src/config.ts	2026-12-07 16:45:45.273044896 +0100
++++ b/src/config.ts	2026-12-07 16:45:45.296878540 +0100
+@@ -19,6 +19,10 @@
    readonly diagnosticsTimeoutMs: number
    readonly initializeTimeoutMs: number
    readonly requestTimeoutMs: number
 +  /** Stop a server nobody has used for this long; the next use restarts it. */
 +  readonly idleTimeoutMs: number
++  /** Maximum simultaneously running language servers; least recently used idle servers stop first. */
++  readonly maxActiveServers: number
    readonly debug: boolean
  }
  
-@@ -42,6 +44,7 @@
+@@ -42,6 +46,8 @@
      diagnosticsTimeoutMs: positive(options.diagnosticsTimeoutMs, 5_000),
      initializeTimeoutMs: positive(options.initializeTimeoutMs, 45_000),
      requestTimeoutMs: positive(options.requestTimeoutMs, 15_000),
-+    idleTimeoutMs: positive(options.idleTimeoutMs, 600_000),
++    idleTimeoutMs: positive(options.idleTimeoutMs, 180_000),
++    maxActiveServers: positive(options.maxActiveServers, 4),
      debug,
    }
  }
---- a/src/manager.ts
-+++ b/src/manager.ts
+diff -ruN a/src/manager.ts b/src/manager.ts
+--- a/src/manager.ts	2026-12-07 16:45:45.273044896 +0100
++++ b/src/manager.ts	2026-12-07 16:45:45.296878540 +0100
 @@ -30,6 +30,8 @@
    starting?: Promise<LspClient>
    broken?: string
@@ -28,7 +33,7 @@
    readonly opened: Set<string>
  }
  
-@@ -145,10 +147,28 @@
+@@ -145,10 +147,45 @@
    readonly #listeners = new Map<string, Set<() => void>>()
    readonly #queues = new Map<string, Promise<void>>()
    #closed = false
@@ -54,10 +59,27 @@
 +      this.#log(`${key} idle, stopping`)
 +      void client.stop()
 +    }
++  }
++
++  /** Stop least-recently-used running servers to stay within maxActiveServers. */
++  #evictExcess(keepKey: string): void {
++    const limit = this.#settings.maxActiveServers
++    const running = [...this.#entries.entries()]
++      .filter(([k, entry]) => k !== keepKey && entry.client?.running && !entry.starting)
++      .sort((a, b) => (a[1].used ?? 0) - (b[1].used ?? 0))
++    for (let i = 0; running.length - i >= limit; i++) {
++      const [key, entry] = running[i]
++      const client = entry.client
++      if (!client) continue
++      entry.client = undefined
++      entry.warmed = false
++      this.#log(`${key} evicted (maxActiveServers=${limit}), stopping`)
++      void client.stop()
++    }
    }
  
    serversFor(file: string): ServerConfig[] {
-@@ -393,6 +413,7 @@
+@@ -393,6 +430,7 @@
        entry = { opened: new Set() }
        this.#entries.set(key, entry)
      }
@@ -65,7 +87,15 @@
      if (entry.client?.failure) entry.broken = entry.client.failure.message
      if (entry.broken) throw new Error(entry.broken)
      if (entry.client?.running) return entry.client
-@@ -459,6 +480,7 @@
+@@ -400,6 +438,7 @@
+     const current = entry
+     current.opened.clear()
+     current.warmed = false
++    this.#evictExcess(key)
+     this.#published.delete(key)
+     const client = new LspClient({
+       id: key,
+@@ -459,6 +498,7 @@
  
    async shutdown(): Promise<void> {
      this.#closed = true
