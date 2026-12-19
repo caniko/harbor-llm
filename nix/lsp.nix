@@ -124,15 +124,16 @@ in rec {
       name = "harbor-lsp";
       version = "0.1.0";
       description = "Language servers from each project's Harbor LSP map";
-      lspServers = lib.mapAttrs' (family: languages: let
-        extensions = lib.concatLists (lib.attrValues languages);
-      in
-        lib.nameValuePair "harbor-${family}" {
-          command = lib.getExe cli;
-          args = ["serve" (lib.concatStringsSep "," extensions)];
-          extensionToLanguage = lib.concatMapAttrs (language: lib.flip lib.genAttrs (_: language)) languages;
-        })
-      families;
+      lspServers =
+        lib.mapAttrs' (family: languages: let
+          extensions = lib.concatLists (lib.attrValues languages);
+        in
+          lib.nameValuePair "harbor-${family}" {
+            command = lib.getExe cli;
+            args = ["serve" (lib.concatStringsSep "," extensions)];
+            extensionToLanguage = lib.concatMapAttrs (language: lib.flip lib.genAttrs (_: language)) languages;
+          })
+        families;
     };
   };
 

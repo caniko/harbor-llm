@@ -56,14 +56,11 @@
         inherit system;
         overlays = [(import harbor-rs.inputs.rust-overlay)];
       };
-      inherit
-        (harbor-rs.lib.mkToolchain {
-          pkgs = rustPkgs;
-          toolchainProfile = "stable";
-          cache.enable = false;
-        })
-        craneLib
-        ;
+      inherit (harbor-rs.lib.mkToolchain {
+        pkgs = rustPkgs;
+        toolchainProfile = "stable";
+        cache.enable = false;
+      }) craneLib;
       custodianArgs = {
         pname = "harbor-llm-custodian";
         version = "0.1.0";
